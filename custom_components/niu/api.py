@@ -24,6 +24,9 @@ APP_ID = "niu_ktdrr960"
 REQUEST_TIMEOUT = (10, 30)
 TOKEN_REFRESH_MARGIN = 5 * 60
 TOKEN_REFRESH_FALLBACK = 22 * 60 * 60
+# NIU answers an invalidated or expired token with HTTP 200 and one of these
+# JSON statuses instead of HTTP 401 (e.g. 1131 "Incorrect Login Details").
+AUTH_REJECTED_NIU_STATUSES = frozenset({1131})
 
 
 class NiuApiError(Exception):
@@ -273,15 +276,32 @@ class NiuApi:
         attempted_generation = self._auth_generation
         response = self._perform_request(method, path, headers=headers, **kwargs)
 
-        if response.status_code == 401:
+        if self._is_auth_rejection(response):
+            _LOGGER.info("NIU rejected the access token; renewing authentication")
             self._recover_authentication(attempted_generation)
             response = self._perform_request(method, path, headers=headers, **kwargs)
-            if response.status_code == 401:
+            if self._is_auth_rejection(response):
                 raise NiuAuthenticationError(
                     "NIU rejected authentication after token recovery"
                 )
 
         return self._parse_response(response)
+
+    @staticmethod
+    def _is_auth_rejection(response) -> bool:
+        """Return True when NIU rejected the token (HTTP 401 or JSON status)."""
+        if response.status_code == 401:
+            return True
+        if response.status_code != 200:
+            return False
+        try:
+            payload = response.json()
+        except (ValueError, requests.exceptions.RequestException):
+            return False
+        return (
+            isinstance(payload, dict)
+            and payload.get("status") in AUTH_REJECTED_NIU_STATUSES
+        )
 
     def _perform_request(
         self,
