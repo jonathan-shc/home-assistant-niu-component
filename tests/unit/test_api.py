@@ -300,6 +300,53 @@ class NiuApiTest(unittest.TestCase):
         retry_headers = api_module.requests.get.call_args_list[1].kwargs["headers"]
         self.assertEqual(retry_headers["token"], "password-access")
 
+    def test_niu_status_1131_relogs_in_and_retries_request_once(self) -> None:
+        """NIU's HTTP 200 + status 1131 token rejection must trigger recovery."""
+        self.set_authenticated("old-access", refresh_token="refresh-token")
+        api_module.requests.get.side_effect = [
+            FakeResponse(200, {"status": 1131, "desc": "Incorrect Login Details"}),
+            data_response("recovered-1131"),
+        ]
+        api_module.requests.post.return_value = token_response("new-access")
+
+        with patch.object(api_module, "monotonic", return_value=0):
+            result = self.api.get_info(api_module.MOTOR_BATTERY_API_URI)
+
+        self.assertEqual(result["data"]["value"], "recovered-1131")
+        self.assertEqual(api_module.requests.get.call_count, 2)
+        self.assertEqual(api_module.requests.post.call_count, 1)
+        retry_headers = api_module.requests.get.call_args_list[1].kwargs["headers"]
+        self.assertEqual(retry_headers["token"], "new-access")
+
+    def test_repeated_status_1131_raises_authentication_error(self) -> None:
+        """A second 1131 after recovery must not loop."""
+        self.set_authenticated("old-access", refresh_token="refresh-token")
+        api_module.requests.get.side_effect = [
+            FakeResponse(200, {"status": 1131, "desc": "Login information error"}),
+            FakeResponse(200, {"status": 1131, "desc": "Login information error"}),
+        ]
+        api_module.requests.post.return_value = token_response("new-access")
+        with (
+            patch.object(api_module, "monotonic", return_value=0),
+            self.assertRaises(api_module.NiuAuthenticationError),
+        ):
+            self.api.get_info(api_module.MOTOR_BATTERY_API_URI)
+
+        self.assertEqual(api_module.requests.get.call_count, 2)
+
+    def test_other_niu_status_does_not_trigger_relogin(self) -> None:
+        """Non-auth NIU statuses stay ordinary response errors."""
+        self.set_authenticated("old-access", refresh_token="refresh-token")
+        api_module.requests.get.return_value = FakeResponse(
+            200, {"status": 1, "desc": "busy"}
+        )
+        with (
+            patch.object(api_module, "monotonic", return_value=0),
+            self.assertRaises(api_module.NiuResponseError),
+        ):
+            self.api.get_info(api_module.MOTOR_BATTERY_API_URI)
+        self.assertEqual(api_module.requests.post.call_count, 0)
+
     def test_second_401_raises_authentication_error_without_looping(self) -> None:
         """Authentication recovery should retry exactly once."""
         self.set_authenticated("old-access", refresh_token="refresh-token")
